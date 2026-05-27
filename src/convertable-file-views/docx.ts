@@ -42,6 +42,80 @@ export default class DocxFileView extends ConvertibleFileView {
     return DocxFileView.getFilePreview(this.plugin, this.file)
   }
 
+  /**
+   * Fix #17: Pre-process mammoth HTML to convert Word footnotes into
+   * standard HTML footnote format that turndown / htmlToMarkdown can handle.
+   *
+   * Mammoth produces:
+   *   <a href="#_ftn1" id="_ftnref1"><sup>1</sup></a>  (reference)
+   *   <div id="_ftn1"><p><a href="#_ftnref1">[1]</a> text</p></div>  (definition)
+   *
+   * We rewrite these into:
+   *   <sup data-footnote-ref="1">[1]</sup>  (reference)
+   *   <div data-footnote="1">[1] text</div>  (definition)
+   */
+  private static fixFootnotes(html: string): string {
+    // Extract footnote definitions: <div id="_ftnN">...</div>
+    const fnDefRegex = /<div\s+id="_ftn(\d+)"[^>]*>([\s\S]*?)<\/div>/gi
+    const fnMap = new Map<string, string>()
+
+    let match: RegExpExecArray | null
+    while ((match = fnDefRegex.exec(html)) !== null) {
+      const num = match[1]
+      // Strip the back-link <a href="#_ftnrefN">[N]</a> from definition content
+      let content = match[2]
+      content = content.replace(/<a\s+href="#_ftnref\d+"[^>]*>\[?\d*\]?<\/a>/gi, "")
+      content = content.trim()
+      fnMap.set(num, content)
+    }
+
+    if (fnMap.size === 0) return html
+
+    // Replace footnote references with cleaner markup
+    let result = html.replace(
+      /<a\s+href="#_ftn(\d+)"\s+id="_ftnref\d+"[^>]*>([\s\S]*?)<\/a>/gi,
+      (_m, num, inner) => {
+        return `<sup data-footnote-ref="${num}">[${num}]</sup>`
+      }
+    )
+
+    // Replace footnote definitions with cleaner markup
+    result = result.replace(fnDefRegex, (_m, num, _content) => {
+      const defContent = fnMap.get(num) || ""
+      return `<div data-footnote="${num}"><strong>[${num}]</strong> ${defContent}</div>`
+    })
+
+    return result
+  }
+
+  /**
+   * Post-process markdown to ensure footnotes are in proper Obsidian format.
+   * Converts patterns like [^1]: text from HTML footnotes into clean markdown footnotes.
+   */
+  private static fixFootnoteMarkdown(markdown: string): string {
+    // Fix broken footnote references that mammoth/turndown may mangle
+    // Pattern: (#^[1)]|Comment #[ 1]])  ->  [^1]
+    markdown = markdown.replace(
+      /\(#\^\[(\d+)\)\|Comment\s*#\[?\s*\d+\s*\]?\]\)/g,
+      "[^$1]"
+    )
+
+    // Also fix simpler mangled patterns: [^ [1]] or similar
+    markdown = markdown.replace(
+      /\[\^\s*\[(\d+)\]\]/g,
+      "[^$1]"
+    )
+
+    // Fix footnote back-references that may appear as raw HTML links
+    // <a href="#_ftnref1">[1]</a> -> [^1]
+    markdown = markdown.replace(
+      /\[?\[?\d*\]?\]?\(#_ftnref\d+\)/g,
+      ""
+    )
+
+    return markdown
+  }
+
   async getMarkdownContent(attachmentsDirectory: string): Promise<string | null> {
     if (!this.file) return null
 
@@ -86,35 +160,52 @@ export default class DocxFileView extends ConvertibleFileView {
       conversionOptions.convertImage = mammoth.images.dataUri
     } else {
       // DEFAULT state: Extract to files
+      // Fix #23: Add try-catch per image so one failure doesn't break all subsequent images
       conversionOptions.convertImage = mammoth.images.imgElement(async (image: any) => {
-        console.debug(`Extracting image ${image.altText ?? ""}`)
-        const imageBinary = await image.read()
+        try {
+          console.debug(`Extracting image ${image.altText ?? ""}`)
+          const imageBinary = await image.read()
 
-        const fallbackFilename = this.plugin.settings.getSetting("fallbackAttachmentName")
-        let attachmentFilename = this.file?.name.replace(/\.docx$/, "") ?? ""
-        if (this.plugin.settings.getSetting("useImageAltAsFilename"))
-          attachmentFilename = image.altText?.replace(/\n/g, " ") ?? ""
-        const fileExtension = MimeUtils.EXTENSIONS[image.contentType] ?? "png"
+          const fallbackFilename = this.plugin.settings.getSetting("fallbackAttachmentName")
+          let attachmentFilename = this.file?.name.replace(/\.docx$/, "") ?? ""
+          if (this.plugin.settings.getSetting("useImageAltAsFilename"))
+            attachmentFilename = image.altText?.replace(/\n/g, " ") ?? ""
+          const fileExtension = MimeUtils.EXTENSIONS[image.contentType] ?? "png"
 
-        const path = await FileUtils.createBinary(this.app, attachmentsDirectory, attachmentFilename, fallbackFilename, fileExtension, imageBinary)
-        console.debug(`Extracted image to ${path}`)
+          const path = await FileUtils.createBinary(this.app, attachmentsDirectory, attachmentFilename, fallbackFilename, fileExtension, imageBinary)
+          console.debug(`Extracted image to ${path}`)
 
-        return { src: path.contains(" ") ? `<${path}>` : path, alt: attachmentFilename }
+          return { src: path.contains(" ") ? `<${path}>` : path, alt: attachmentFilename }
+        } catch (err) {
+          // Fix #23: On failure, return a broken-image placeholder instead of crashing
+          console.error(`Failed to extract image "${image.altText ?? "unknown"}":`, err)
+          const altText = image.altText || "image"
+          return { src: "", alt: `[Failed: ${altText}]` }
+        }
       })
     }
     
     const html = await mammoth.convertToHtml({ arrayBuffer: fileBuffer }, conversionOptions)
 
+    // Fix #17: Pre-process footnotes from mammoth HTML
+    const fixedHtml = DocxFileView.fixFootnotes(html.value)
+
     // Convert HTML to Markdown
     let markdown
     if (!this.plugin.settings.getSetting("importComments")) {
-      markdown = htmlToMarkdown(html.value)
+      markdown = htmlToMarkdown(fixedHtml)
     } else {
       const turndownService = ObsidianTurndown.getService()
 
       turndownService.addRule('comments-sup', {
         filter: ['sup'],
-        replacement: function (content) {
+        replacement: function (content, node: HTMLElement) {
+          // Fix #17: Handle footnote references with data-footnote-ref attribute
+          const footnoteRef = node.getAttribute('data-footnote-ref')
+          if (footnoteRef) {
+            return `[^${footnoteRef}]`
+          }
+
           // [[MS2]](#comment-1) -> MS
           const author = content.match(/\[\[(\D+)\d*\]/)?.[1] ?? "Unknown Author"
           // [[MS2]](#comment-1) -> 2
@@ -123,6 +214,17 @@ export default class DocxFileView extends ConvertibleFileView {
           const commentId = content.match(/#([^\)]+)/)?.[1] ?? "comment-0"
 
           return ` ([[#^${commentId}|Comment ${author} ${commentNumber}]])`
+        }
+      })
+
+      // Fix #17: Rule for footnote definitions with data-footnote attribute
+      turndownService.addRule('footnote-definition', {
+        filter: function (node) {
+          return !!(node.nodeName === 'DIV' && node.getAttribute('data-footnote'))
+        },
+        replacement: function (content, node: HTMLElement) {
+          const num = node.getAttribute('data-footnote')
+          return `\n[^${num}]: ${content.trim()}`
         }
       })
 
@@ -176,8 +278,11 @@ export default class DocxFileView extends ConvertibleFileView {
         }
       })
 
-      markdown = turndownService.turndown(html.value)
+      markdown = turndownService.turndown(fixedHtml)
     }
+
+    // Fix #17: Post-process to clean up any remaining mangled footnote patterns
+    markdown = DocxFileView.fixFootnoteMarkdown(markdown)
 
     return markdown
   }

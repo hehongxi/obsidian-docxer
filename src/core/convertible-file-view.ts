@@ -24,6 +24,9 @@ export default abstract class ConvertibleFileView extends EditableFileView {
   async onOpen() {
 		await super.onOpen()
 
+    // Add convert action to the view header bar (always visible, even on mobile)
+    this.addAction("file-text", "Convert to Markdown", () => this.convertFile())
+
     this.header = document.createElement("div")
     this.header.id = "docxer-header"
 
